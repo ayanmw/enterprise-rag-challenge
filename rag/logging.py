@@ -57,6 +57,14 @@ def rename_log(log_file: str = "rag.debug.log", prefix: str = "") -> str:
         return log_file
     date_str = datetime.now().strftime("%Y%m%d")
     new_name = f"rag.debug.{prefix}{date_str}.log".rstrip(".")
-    new_path = log_path.with_name(new_name)
+    # 避免 .log.bak 被重命名
+    new_path = Path(str(log_path.parent) + "/" + new_name)
+    # 关闭文件句柄（Windows 上文件被日志 handler 占用）
+    import logging
+    root = logging.getLogger()
+    for h in root.handlers[:]:
+        if isinstance(h, logging.FileHandler) and str(h.baseFilename) == str(log_path):
+            h.close()
+            root.removeHandler(h)
     log_path.rename(new_path)
     return str(new_path)

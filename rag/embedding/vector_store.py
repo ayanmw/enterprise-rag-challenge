@@ -61,14 +61,13 @@ class FaissVectorStore:
                 ids=ids,
             )
         else:
-            # 已有索引：逐条添加
-            for i, (text, emb, meta) in enumerate(zip(texts, embeddings, metadatas)):
-                self._index.add_embeddings(
-                    [text],
-                    [emb],
-                    [meta],
-                    ids=[ids[i]],
-                )
+            # 已有索引：add_embeddings 接受 (text, embedding) 对
+            text_emb_pairs = list(zip(texts, embeddings))
+            self._index.add_embeddings(
+                text_emb_pairs,
+                metadatas=metadatas,
+                ids=ids,
+            )
 
         # 保存元数据映射
         for i, c in enumerate(chunks):
