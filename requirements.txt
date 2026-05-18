@@ -6,6 +6,7 @@ rich>=10.0
 
 # PDF parsing
 PyPDF2>=3.0
+pycryptodome>=3.0          # AES 加密 PDF 解密依赖
 docling>=2.0
 
 # Embedding + retrieval
