@@ -38,7 +38,7 @@ The competition runs in rounds (Round 1: Sept 2024, Round 2: Feb 2025). Each rou
 
 ## RAG System (`rag/` package)
 
-Complete RAG pipeline implemented as a Python package with CLI (`python -m rag.cli`).
+Complete RAG pipeline implemented as a Python package with CLI (`python -m rag.cli`). Chunk caching saves parsed chunks to `rag/artifacts/chunk_cache/{sha1}.json` to avoid re-parsing and wasting API tokens.
 
 **Pipeline:** PDF → 解析(PyPDF2/Docling) → 分块 → 向量化(DashScope) → FAISS+BM25 → 混合检索 → Rerank(BGE) → LLM回答
 
@@ -57,22 +57,61 @@ Complete RAG pipeline implemented as a Python package with CLI (`python -m rag.c
 
 **Key commands:**
 ```bash
-python -m rag.cli index --parser pypdf2    # 构建索引
-python -m rag.cli answer --output sub.json  # 回答问题
+python -m rag.cli index --limit 3           # 用 3 个 PDF 快速验证
+python -m rag.cli index                      # 构建全量索引（自动读取缓存）
+python -m rag.cli answer --output sub.json   # 回答问题
 python -m rag.cli evaluate --submission sub.json  # 自评估
-python -m rag.cli pipeline                  # 一键运行
+python -m rag.cli pipeline --limit 3         # 一键运行（少量 PDF）
+python -m rag.cli pipeline                   # 一键运行（全量）
 ```
 
-**Design decisions:**
+**RAG Design decisions:**
 - PDF SHA1 derived from filename (PDFs are SHA1-named)
 - `page_index` is 0-based to match `rank.py`'s SourceReference
 - BM25 uses `re.findall(r'[a-z0-9]+', text.lower())` for English (not jieba)
 - N/A detection is critical — 45% of ground truth answers are "N/A"
 - TSP signature skipped for dev; uses `sha256(answers_json)[:8]`
 
+## Pydantic Models
+
+Key schemas (defined in both `main.py` and `rank.py`):
+
+- `Question(text, kind)` — generated question
+- `Answer(question_text, kind, value, references)` — submission answer
+- `SourceReference(pdf_sha1, page_index)` — citation to source PDF
+- `AnswerSubmission(answers, team_email, submission_name, signature, file_name, time)` — full team submission
+- `ReportEntry(letters, pages, meta, currency, sha1)` — dataset entry for one annual report
+- `AnnualReportInfo` — metadata flags (industry, has_layoffs, has_esg_initiatives, etc.)
+
 ## Dependencies
 
 Challenge framework (root): `click`, `pydantic`, `pandas`, `rich`, `requests`
-RAG system (`requirements.txt`): `click`, `pydantic`, `pydantic-settings`, `PyPDF2`, `docling`, `faiss-cpu`, `rank_bm25`, `transformers`, `torch`, `sentence-transformers`, `dashscope`, `pandas`
+RAG system (`requirements.txt`): `click`, `pydantic`, `pydantic-settings`, `PyPDF2`, `docling`, `faiss-cpu`, `rank_bm25`, `transformers`, `torch`, `sentence-transformers`, `dashscope`, `pandas`, `langchain-community`, `langchain-text-splitters`, `langchain-core`
 
 **Required env var:** `DASHSCOPE_API_KEY` — Alibaba DashScope API key for LLM and embeddings
+
+## Challenge Key Commands
+
+```bash
+# Generate a verifiable random seed from Drand
+python gen_seed.py
+
+# Step 1: Sample 20 PDFs from the dataset
+python main.py step1 --seed=1836201229 --count=20
+
+# Step 2: Generate 40 questions from the subset
+python main.py step2 --seed=3031428637 --count=40 --subset=subset.csv
+
+# Run the ranking against ground truth
+python rank.py
+
+# Test the deterministic RNG distribution
+python main.py test_rng --limit=100 --count=100 --seed=42
+```
+
+## Important Design Details
+
+- The `DeterministicRNG` uses LCG parameters `(a=1664525, c=1013904223, m=2^32)`. It is NOT cryptographically secure; it exists solely for cross-machine reproducibility.
+- Questions intentionally include companies not in the PDF subset to detect hallucination. Correct answer is `"N/A"`.
+- The `round2/dataset.json` entries have boolean feature flags that gate which question generators can target a given company (e.g., `ask_layoffs` only picks companies where `has_layoffs=True`).
+- `rank.py` and `main.py` each define their own copy of `Answer`, `SourceReference`, `AnswerSubmission` — they are not shared modules.
