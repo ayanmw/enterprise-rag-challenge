@@ -55,13 +55,32 @@
 - 分隔符优先级：`\n\n` → `\n` → `. ` → ` ` → 逐字
 - 每块保留：`pdf_sha1`（来源文件）、`page_index`（0-based 页码）、`chunk_index`
 
-### 3. 嵌入（消耗 API token）
+### Token 消耗详解
 
-- 模型：DashScope `text-embedding-v1`（1536 维）
-- 批量大小：500 条/批，避免内存溢出
-- **只有嵌入步骤调用外部 API**，BM25 完全本地
+系统运行涉及外部 API 调用的步骤，都会消耗 DashScope 的 token。控制台输出会用标签标注：
 
-### 4. 混合检索
+| 步骤 | 标签 | 消耗 API token？ | 调用什么 | 说明 |
+|------|------|:-:|------|------|
+| PDF 解析 | `【本地】` | ❌ | 无 | PyPDF2/Docling 纯本地运行，首次解析后缓存到 `chunk_cache/`，重建索引时直接读缓存 |
+| 文本分块 | `【本地】` | ❌ | 无 | RecursiveCharacterTextSplitter 本地运行 |
+| 向量嵌入（构建索引） | `【调用 API】` | ✅ | DashScope `text-embedding-v1` | 将每个 chunk 转为 1536 维向量。**只有此步骤和查询嵌入消耗 embedding token**。约 150,000 个 chunk / 500 条每批 ≈ 300 次 API 调用 |
+| BM25 索引构建 | `【本地】` | ❌ | 无 | Python 本地分词，构建倒排索引 |
+| 多查询扩展 | `【调用 LLM】` | ✅ | deepseek-v3 | 每个问题生成 3 个查询变体，约 100 次 LLM 调用 |
+| 查询嵌入（检索时） | `【API: 查询嵌入】` | ✅ | DashScope `text-embedding-v1` | 每个查询变体需嵌入，100 题 × 4 变体 ≈ 400 次 |
+| 重排序 | `【本地】` | ❌ | 无 | BGE-reranker-base 本地推理（需 GPU 加速，无 GPU 则 CPU） |
+| 答案生成 | `【调用 LLM】` | ✅ | deepseek-v3 | 每个问题 1 次 LLM 调用，约 100 次 |
+| 自评估 | `【本地】` | ❌ | 无 | 本地对比 `answers.json` 计算评分 |
+
+**合计 token 消耗（100 PDF, 100 题）：**
+- **Embedding token**：~150,000 chunks（构建索引，约 300 次调用）+ ~400 查询（回答问题，约 400 次调用）
+- **LLM token**：~100 次查询扩展 + ~100 次答案生成 = ~200 次 deepseek-v3 调用
+
+**节省 token 的方法：**
+1. `--limit N` — 先用少量 PDF 验证 pipeline，缓存已建立后再扩展到全量
+2. Chunk 缓存 — 已解析的 PDF 不会重新调用嵌入 API
+3. `--num-query-variations 0` — 关闭查询扩展可减少 100 次 LLM + ~300 次嵌入调用（但可能降低准确度）
+
+## 使用指南
 
 ```
 最终分数 = α × BM25_归一化 + (1-α) × 向量_归一化
