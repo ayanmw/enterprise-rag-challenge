@@ -114,11 +114,18 @@ class IndexBuilder:
         t_embed = time.time()
         embedder = EmbeddingService(self.config)
         batch_size = 500
+        total_batches = (len(all_chunks) + batch_size - 1) // batch_size
         for i in range(0, len(all_chunks), batch_size):
+            batch_num = i // batch_size + 1
             batch = all_chunks[i : i + batch_size]
             t0_b = time.time()
             self.vector_store.add_chunks(batch, embedder)
-            log.debug("嵌入批次 %d: %d chunks, %.1fs", i // batch_size + 1, len(batch), time.time() - t0_b)
+            elapsed_b = time.time() - t0_b
+            done = min(batch_num * batch_size, len(all_chunks))
+            print(f"  嵌入进度: [{batch_num}/{total_batches}] "
+                  f"已处理 {done}/{len(all_chunks)} chunks ({elapsed_b:.1f}s)")
+            log.debug("嵌入批次 %d/%d: %d chunks, %.1fs",
+                      batch_num, total_batches, len(batch), elapsed_b)
         t_embed_total = time.time() - t_embed
         print(f"  嵌入完成 ({t_embed_total:.1f}s)")
         log.info("[API] 嵌入完成, 总耗时 %.1fs", t_embed_total)
