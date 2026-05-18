@@ -53,6 +53,9 @@ class AnswerSubmission(BaseModel):
     team_email: str
     submission_name: str
     signature: str = ""
+    time: str = ""
+    tsp_signature: str = ""
+    submission_digest: str = ""
 
 
 class CanonicData(BaseModel):

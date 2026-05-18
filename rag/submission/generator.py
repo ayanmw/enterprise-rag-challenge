@@ -41,6 +41,9 @@ class SubmissionGenerator:
             team_email=team_email or self.config.team_email,
             submission_name=submission_name or self.config.submission_name,
             signature="",
+            time=datetime.now().strftime("%Y-%m-%d, %H:%M:%S"),
+            tsp_signature="",
+            submission_digest="",
         )
 
         # 生成签名：对 answers 内容做 SHA256，取前 8 位
