@@ -108,8 +108,8 @@ class IndexBuilder:
         print(f"\n共 {len(all_chunks)} 个文本块 (新解析 {new_count} 份, 缓存命中 {cached_count} 份, 失败 {fail_count} 份)")
         log.info("解析完成: total=%d, new=%d, cached=%d, failed=%d", len(all_chunks), new_count, cached_count, fail_count)
 
-        # 嵌入 — 调用 API，消耗 token
-        print("【调用 API】正在生成向量嵌入...")
+        # 嵌入 — 调用 API，消耗 token（有 embedding 缓存，缓存命中时为【本地】）
+        print("【调用 API / 本地缓存】正在生成向量嵌入...")
         log.info("[API] 正在调用 DashScope embedding (消耗 token)...")
         t_embed = time.time()
         embedder = EmbeddingService(self.config)
@@ -122,13 +122,22 @@ class IndexBuilder:
             self.vector_store.add_chunks(batch, embedder)
             elapsed_b = time.time() - t0_b
             done = min(batch_num * batch_size, len(all_chunks))
+            hits = embedder._cache_hits
+            misses = embedder._cache_misses
             print(f"  嵌入进度: [{batch_num}/{total_batches}] "
-                  f"已处理 {done}/{len(all_chunks)} chunks ({elapsed_b:.1f}s)")
-            log.debug("嵌入批次 %d/%d: %d chunks, %.1fs",
-                      batch_num, total_batches, len(batch), elapsed_b)
+                  f"已处理 {done}/{len(all_chunks)} chunks "
+                  f"(缓存命中 {hits}, 未命中 {misses}, {elapsed_b:.1f}s)")
+            log.debug("嵌入批次 %d/%d: %d chunks, 命中 %d, 未命中 %d, %.1fs",
+                      batch_num, total_batches, len(batch), hits, misses, elapsed_b)
         t_embed_total = time.time() - t_embed
-        print(f"  嵌入完成 ({t_embed_total:.1f}s)")
-        log.info("[API] 嵌入完成, 总耗时 %.1fs", t_embed_total)
+        total_cached = embedder._cache_hits
+        total_missed = embedder._cache_misses
+        saved = total_cached * 100  # 估算节省的 token
+        print(f"  嵌入完成 ({t_embed_total:.1f}s) — "
+              f"缓存命中 {total_cached}, API 调用 {total_missed}, "
+              f"节省约 {saved:,} token")
+        log.info("[API] 嵌入完成, 总耗时 %.1fs, 缓存命中 %d, 未命中 %d",
+                 t_embed_total, total_cached, total_missed)
 
         # BM25 — 本地
         print("【本地】正在构建 BM25 索引...")

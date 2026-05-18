@@ -63,7 +63,7 @@
 |------|------|:-:|------|------|
 | PDF 解析 | `【本地】` | ❌ | 无 | PyPDF2/Docling 纯本地运行，首次解析后缓存到 `chunk_cache/`，重建索引时直接读缓存 |
 | 文本分块 | `【本地】` | ❌ | 无 | RecursiveCharacterTextSplitter 本地运行 |
-| 向量嵌入（构建索引） | `【调用 API】` | ✅ | DashScope `text-embedding-v1` | 将每个 chunk 转为 1536 维向量。**只有此步骤和查询嵌入消耗 embedding token**。约 150,000 个 chunk / 500 条每批 ≈ 300 次 API 调用 |
+| 向量嵌入（构建索引） | `【调用 API】` | ✅ | DashScope `text-embedding-v1` | 将每个 chunk 转为 1536 维向量。**embedding 结果缓存到 `embedding_cache/`**，相同文本不会重复请求 API。约 150,000 个 chunk / 500 条每批 ≈ 300 次 API 调用（首次），重建索引时缓存命中后 ≈ 0 次 |
 | BM25 索引构建 | `【本地】` | ❌ | 无 | Python 本地分词，构建倒排索引 |
 | 多查询扩展 | `【调用 LLM】` | ✅ | deepseek-v3 | 每个问题生成 3 个查询变体，约 100 次 LLM 调用 |
 | 查询嵌入（检索时） | `【API: 查询嵌入】` | ✅ | DashScope `text-embedding-v1` | 每个查询变体需嵌入，100 题 × 4 变体 ≈ 400 次 |
@@ -77,8 +77,9 @@
 
 **节省 token 的方法：**
 1. `--limit N` — 先用少量 PDF 验证 pipeline，缓存已建立后再扩展到全量
-2. Chunk 缓存 — 已解析的 PDF 不会重新调用嵌入 API
-3. `--num-query-variations 0` — 关闭查询扩展可减少 100 次 LLM + ~300 次嵌入调用（但可能降低准确度）
+2. Chunk 缓存 — 已解析的 PDF 不会重新解析（`chunk_cache/`）
+3. Embedding 缓存 — 相同文本的 embedding 向量缓存到 `embedding_cache/`，重建索引时如果 PDF 未变化则缓存全命中（`embedding_cache/`）
+4. `--num-query-variations 0` — 关闭查询扩展可减少 100 次 LLM + ~300 次嵌入调用（但可能降低准确度）
 
 ## 使用指南
 

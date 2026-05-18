@@ -4,15 +4,24 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import faiss
+import numpy as np
 from langchain_community.vectorstores import FAISS
 
 from rag.config import RagConfig
 from rag.embedding.embedder import EmbeddingService
+from rag.logging import get_logger
 from rag.models import Chunk
 
 
+log = get_logger("vector_store")
+
+
 class FaissVectorStore:
-    """FAISS 向量存储，附带 chunk 元数据管理"""
+    """FAISS 向量存储，附带 chunk 元数据管理
+
+    添加 chunk 时使用 EmbeddingService.embed_documents() 生成向量，
+    该服务内置缓存，相同文本不会重复调用 API。
+    """
 
     def __init__(self, config: RagConfig):
         self.config = config
@@ -22,7 +31,11 @@ class FaissVectorStore:
         self._next_id: int = 0
 
     def add_chunks(self, chunks: List[Chunk], embedder: EmbeddingService) -> None:
-        """将 Chunk 列表嵌入并加入 FAISS 索引"""
+        """将 Chunk 列表嵌入并加入 FAISS 索引
+
+        使用 EmbeddingService.embed_documents() 而非 FAISS.from_texts，
+        以利用 embedding 缓存节省 API token。
+        """
         texts = [c.text for c in chunks]
         metadatas = [
             {
@@ -33,13 +46,29 @@ class FaissVectorStore:
             for c in chunks
         ]
 
+        # 通过 EmbeddingService 获取向量（带缓存）
+        embeddings = embedder.embed_documents(texts)
+        emb_np = np.array(embeddings)
+
+        ids = list(range(self._next_id, self._next_id + len(chunks)))
+
         if self._index is None:
-            self._index = FAISS.from_texts(
-                texts, embedder._embed, metadatas=metadatas, ids=list(range(self._next_id, self._next_id + len(chunks)))
+            # 首次创建：从 numpy 构建 FAISS
+            self._index = FAISS.from_embeddings(
+                zip(texts, embeddings),
+                embedder._embed,
+                metadatas=metadatas,
+                ids=ids,
             )
         else:
-            ids = list(range(self._next_id, self._next_id + len(chunks)))
-            self._index.add_texts(texts, metadatas, ids=ids)
+            # 已有索引：逐条添加
+            for i, (text, emb, meta) in enumerate(zip(texts, embeddings, metadatas)):
+                self._index.add_embeddings(
+                    [text],
+                    [emb],
+                    [meta],
+                    ids=[ids[i]],
+                )
 
         # 保存元数据映射
         for i, c in enumerate(chunks):
