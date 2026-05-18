@@ -22,10 +22,32 @@ class Evaluator:
         self._load_ground_truth()
 
     def _load_ground_truth(self) -> None:
-        """加载标准答案"""
-        with open(self.config.answers_path, "r", encoding="utf-8") as f:
-            data = CanonicFile.model_validate_json(f.read())
-        self.ground_truth = data.root
+        """加载标准答案，支持 Round1 (LIST) 和 Round2 (DICT) 格式"""
+        with open(self.config.answers_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_data = json.load(f)
+
+        if isinstance(raw_data, dict):
+            # Round2 格式: Dict[str, CanonicData]
+            data = CanonicFile.model_validate({"root": raw_data})
+            self.ground_truth = data.root
+        elif isinstance(raw_data, list):
+            # Round1 格式: List[{"question", "schema", "answer", ...}]
+            self.ground_truth = {}
+            for item in raw_data:
+                q_text = item.get("question", "")
+                kind = item.get("schema", "name")
+                raw_answers = item.get("answer", [])
+                # Round1 answer 可能是混合类型，转为字符串列表
+                answers = [str(a) if a is not None else "N/A" for a in raw_answers]
+                # Round1 无 reference_pools
+                reference_pools = item.get("reference_pools", [])
+                self.ground_truth[q_text] = CanonicData(
+                    kind=kind,
+                    answers=answers,
+                    reference_pools=reference_pools,
+                )
+        else:
+            raise ValueError(f"不支持的 answers.json 格式: {type(raw_data)}")
 
     def evaluate(
         self, answers: List[StructuredAnswer]

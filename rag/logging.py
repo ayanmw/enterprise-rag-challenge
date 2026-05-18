@@ -5,6 +5,7 @@
 """
 import logging
 import sys
+from datetime import datetime
 from pathlib import Path
 
 
@@ -44,3 +45,18 @@ def setup_logging(
 def get_logger(name: str) -> logging.Logger:
     """获取子 logger（按模块名）"""
     return logging.getLogger(f"rag.{name}")
+
+
+def rename_log(log_file: str = "rag.debug.log", prefix: str = "") -> str:
+    """重命名日志文件，带上日期和阶段前缀
+
+    例: rag.debug.log → rag.debug.round1_index_20260519.log
+    """
+    log_path = Path(log_file)
+    if not log_path.exists():
+        return log_file
+    date_str = datetime.now().strftime("%Y%m%d")
+    new_name = f"rag.debug.{prefix}{date_str}.log".rstrip(".")
+    new_path = log_path.with_name(new_name)
+    log_path.rename(new_path)
+    return str(new_path)

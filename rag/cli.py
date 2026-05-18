@@ -18,9 +18,48 @@ setup_logging()
 
 
 @click.group()
-def cli():
+@click.option("--round", "round_name", default=None,
+              type=click.Choice(["round1", "round2"]),
+              help="数据集轮次 (round1=20PDF/40题, round2=100PDF/100题)")
+@click.pass_context
+def cli(ctx, round_name):
     """Enterprise RAG Challenge — RAG 系统"""
-    pass
+    ctx.ensure_object(dict)
+    ctx.obj["round_name"] = round_name
+
+
+def _get_config(ctx: click.Context | None = None, **overrides):
+    """获取配置，支持 --round 覆盖 dataset_round"""
+    cfg = RagConfig()
+    round_name = overrides.pop("round_name", None)
+    if ctx and ctx.obj:
+        # Walk up context to find the group-level round_name
+        c = ctx
+        while c:
+            if c.obj and c.obj.get("round_name"):
+                round_name = c.obj.get("round_name")
+                break
+            c = c.parent
+    if round_name:
+        cfg.dataset_round = round_name
+    for key, val in overrides.items():
+        if val is not None:
+            setattr(cfg, key, val)
+    return cfg
+
+
+def _load_questions(q_path: Path) -> list[Question]:
+    """加载问题，适配 Round1 和 Round2 格式"""
+    with open(q_path, "r", encoding="utf-8") as f:
+        questions_data = json.load(f)
+    result: list[Question] = []
+    for q in questions_data:
+        # Round1: {"question": ..., "schema": ...}
+        # Round2: {"text": ..., "kind": ...}
+        text = q.get("text") or q.get("question", "")
+        kind = q.get("kind") or q.get("schema", "name")
+        result.append(Question(text=text, kind=kind))
+    return result
 
 
 @cli.command()
@@ -34,9 +73,10 @@ def cli():
 @click.option("--chunk-overlap", default=200, help="分块重叠（字符数）")
 @click.option("--limit", default=0, type=int, help="限制处理的 PDF 数量（0=全部）")
 @click.option("--force", is_flag=True, help="强制重新解析已有缓存的 PDF")
-def index(config, pdfs_dir, parser, chunk_size, chunk_overlap, limit, force):
+@click.pass_context
+def index(ctx, config, pdfs_dir, parser, chunk_size, chunk_overlap, limit, force):
     """构建 FAISS + BM25 索引（支持缓存，避免重复消耗 API token）"""
-    cfg = RagConfig()
+    cfg = _get_config(ctx)
     if pdfs_dir:
         cfg.pdfs_dir = Path(pdfs_dir)
     cfg.pdf_parser = parser
@@ -67,8 +107,9 @@ def index(config, pdfs_dir, parser, chunk_size, chunk_overlap, limit, force):
 @click.option("--retrieval-top-k", default=10, help="初始检索数量")
 @click.option("--reranker-top-k", default=4, help="重排序后保留数量")
 @click.option("--num-query-variations", default=3, help="查询变体数量")
+@click.pass_context
 def answer(
-    questions, output, team_email, submission_name,
+    ctx, questions, output, team_email, submission_name,
     hybrid_alpha, retrieval_top_k, reranker_top_k, num_query_variations,
 ):
     """使用 RAG pipeline 回答问题并生成提交文件"""
@@ -78,7 +119,7 @@ def answer(
     from rag.retrieval.reranker import BGEReranker
     from rag.submission.generator import SubmissionGenerator
 
-    cfg = RagConfig()
+    cfg = _get_config(ctx)
     if questions:
         cfg.questions_path = Path(questions)
     if team_email:
@@ -90,7 +131,7 @@ def answer(
     cfg.reranker_top_k = reranker_top_k
     cfg.num_query_variations = num_query_variations
 
-    output_path = Path(output) if output else Path("rag/artifacts/submission.json")
+    output_path = Path(output) if output else cfg.artifacts_dir / "submission.json"
 
     p = get_parser(cfg)
     builder = IndexBuilder(cfg, p)
@@ -107,9 +148,7 @@ def answer(
     answerer = AnswerGenerator(cfg)
     sub_gen = SubmissionGenerator(cfg)
 
-    with open(cfg.questions_path, "r", encoding="utf-8") as f:
-        questions_data = json.load(f)
-    question_list = [Question.model_validate(q) for q in questions_data]
+    question_list = _load_questions(cfg.questions_path)
     print(f"共 {len(question_list)} 个问题")
 
     t_total = time.time()
@@ -160,11 +199,12 @@ def answer(
 @cli.command()
 @click.option("--submission", required=True, help="提交文件路径")
 @click.option("--answers", default=None, help="标准答案文件路径")
-def evaluate(submission, answers):
+@click.pass_context
+def evaluate(ctx, submission, answers):
     """评估提交文件，输出评分"""
     from rag.evaluation.evaluator import Evaluator
 
-    cfg = RagConfig()
+    cfg = _get_config(ctx)
     if answers:
         cfg.answers_path = Path(answers)
 
@@ -227,9 +267,10 @@ def preview(pdf, parser):
 @click.option("--limit", default=0, type=int, help="索引阶段限制 PDF 数量（0=全部）")
 @click.option("--force", is_flag=True, help="强制重新构建索引")
 @click.option("--reranker-model", default="", help="Reranker 模型名")
-def pipeline(questions, output, team_email, submission_name, parser, limit, force, reranker_model):
+@click.pass_context
+def pipeline(ctx, questions, output, team_email, submission_name, parser, limit, force, reranker_model):
     """一键运行完整 pipeline: index → answer → evaluate"""
-    cfg = RagConfig()
+    cfg = _get_config(ctx)
     cfg.pdf_parser = parser
     if questions:
         cfg.questions_path = Path(questions)
@@ -240,7 +281,7 @@ def pipeline(questions, output, team_email, submission_name, parser, limit, forc
     if reranker_model:
         cfg.reranker_model = reranker_model
 
-    output_path = Path(output) if output else Path("rag/artifacts/submission.json")
+    output_path = Path(output) if output else cfg.artifacts_dir / "submission.json"
     t0_all = time.time()
 
     # 1. 构建索引
@@ -276,9 +317,7 @@ def pipeline(questions, output, team_email, submission_name, parser, limit, forc
     answerer = AnswerGenerator(cfg)
     sub_gen = SubmissionGenerator(cfg)
 
-    with open(cfg.questions_path, "r", encoding="utf-8") as f:
-        questions_data = json.load(f)
-    question_list = [Question.model_validate(q) for q in questions_data]
+    question_list = _load_questions(cfg.questions_path)
 
     answers = []
     t_answers = time.time()
