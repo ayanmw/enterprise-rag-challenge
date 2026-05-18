@@ -1,10 +1,13 @@
 import json
 import os
+import time
 from pathlib import Path
+from typing import List
 
 from rag.config import RagConfig
 from rag.embedding.embedder import EmbeddingService
 from rag.embedding.vector_store import FaissVectorStore
+from rag.logging import get_logger
 from rag.models import Chunk
 from rag.pdf_parser.base import PdfParser
 from rag.pdf_parser.pypdf2_parser import PyPDF2Parser
@@ -12,7 +15,9 @@ from rag.pdf_parser.docling_parser import DoclingParser
 from rag.retrieval.bm25 import BM25Retriever
 
 
-# 每份 PDF 的 chunk 缓存目录
+log = get_logger("indexer")
+
+
 def _chunk_cache_dir(config: RagConfig) -> Path:
     d = config.artifacts_dir / "chunk_cache"
     d.mkdir(parents=True, exist_ok=True)
@@ -23,6 +28,7 @@ def _save_chunk_cache(sha1: str, chunks: list[Chunk], cache_dir: Path) -> None:
     path = cache_dir / f"{sha1}.json"
     with open(path, "w", encoding="utf-8") as f:
         json.dump([c.model_dump() for c in chunks], f, ensure_ascii=False)
+    log.debug("保存 chunk 缓存: %s (%d chunks)", path.name, len(chunks))
 
 
 def _load_chunk_cache(sha1: str, cache_dir: Path) -> list[Chunk] | None:
@@ -34,7 +40,6 @@ def _load_chunk_cache(sha1: str, cache_dir: Path) -> list[Chunk] | None:
 
 
 def _indexed_sha1s(cache_dir: Path) -> set[str]:
-    """返回已缓存的 PDF SHA1 集合"""
     return {p.stem for p in cache_dir.glob("*.json")}
 
 
@@ -42,9 +47,9 @@ class IndexBuilder:
     """索引构建器：PDF → 解析 → 分块 → 嵌入 → FAISS + BM25 索引
 
     缓存策略：
-    - 每份 PDF 解析后的 chunk 独立缓存到 artifacts/chunk_cache/{sha1}.json
-    - 重新构建索引时，直接从缓存读取 chunk，不再调用 PDF 解析和嵌入 API
-    - 新增 --force 参数可强制重新解析
+    - 每份 PDF 的 chunk 缓存到 artifacts/chunk_cache/{sha1}.json
+    - 重建索引时直接读缓存，不重新解析和调用嵌入 API
+    - --force 强制重新解析
     """
 
     def __init__(self, config: RagConfig, parser: PdfParser):
@@ -54,85 +59,102 @@ class IndexBuilder:
         self.bm25 = BM25Retriever()
 
     def build(self, limit: int = 0, force: bool = False) -> tuple[FaissVectorStore, BM25Retriever]:
-        """构建完整索引
-
-        Args:
-            limit: 限制处理的 PDF 数量（0=全部），用于快速调试
-            force: 强制重新解析已有缓存的 PDF（跳过缓存）
-        """
+        t0 = time.time()
         cache_dir = _chunk_cache_dir(self.config)
         pdf_paths = sorted(self.config.pdfs_dir.glob("*.pdf"))
         if limit > 0:
             pdf_paths = pdf_paths[:limit]
+
+        log.info("开始构建索引: pdf_count=%d, limit=%d, force=%d", len(pdf_paths), limit, force)
         print(f"找到 {len(pdf_paths)} 个 PDF 文件" + (f" (limit={limit})" if limit > 0 else ""))
 
-        already_indexed = _indexed_sha1s(cache_dir)
         new_count = 0
         cached_count = 0
-
-        # 先解析/缓存所有 PDF 的 chunk
+        fail_count = 0
         all_chunks: list[Chunk] = []
+
         for i, pdf_path in enumerate(pdf_paths):
             sha1 = pdf_path.stem
+            t_pdf = time.time()
             print(f"\n[{i + 1}/{len(pdf_paths)}] {pdf_path.name}")
+            log.info("处理 PDF %d/%d: %s", i + 1, len(pdf_paths), pdf_path.name)
 
             chunks: list[Chunk] | None = None
 
-            # 优先从缓存加载
             if not force:
                 cached = _load_chunk_cache(sha1, cache_dir)
                 if cached:
                     chunks = cached
                     cached_count += 1
                     print(f"  从缓存加载 {len(cached)} 个 chunk")
+                    log.debug("缓存命中: %s (%d chunks)", sha1[:8], len(cached))
 
-            # 没有缓存则解析
             if chunks is None:
                 try:
+                    log.info("[本地] 正在解析 PDF: %s (不消耗 API token)", pdf_path.name)
                     chunks = self.parser.parse(pdf_path)
                     _save_chunk_cache(sha1, chunks, cache_dir)
                     new_count += 1
-                    print(f"  解析并缓存 {len(chunks)} 个 chunk")
+                    elapsed = time.time() - t_pdf
+                    print(f"  解析并缓存 {len(chunks)} 个 chunk ({elapsed:.1f}s)")
                 except Exception as e:
                     print(f"  警告: 解析失败 {pdf_path.name}: {e}")
+                    log.error("PDF 解析失败: %s - %s", pdf_path.name, e, exc_info=True)
+                    fail_count += 1
                     continue
 
             all_chunks.extend(chunks)
 
-        print(f"\n共 {len(all_chunks)} 个文本块 (新解析 {new_count} 份, 缓存命中 {cached_count} 份)")
+        print(f"\n共 {len(all_chunks)} 个文本块 (新解析 {new_count} 份, 缓存命中 {cached_count} 份, 失败 {fail_count} 份)")
+        log.info("解析完成: total=%d, new=%d, cached=%d, failed=%d", len(all_chunks), new_count, cached_count, fail_count)
 
-        # 嵌入并构建 FAISS
-        print("正在生成向量嵌入...")
+        # 嵌入 — 调用 API，消耗 token
+        print("【调用 API】正在生成向量嵌入...")
+        log.info("[API] 正在调用 DashScope embedding (消耗 token)...")
+        t_embed = time.time()
         embedder = EmbeddingService(self.config)
         batch_size = 500
         for i in range(0, len(all_chunks), batch_size):
             batch = all_chunks[i : i + batch_size]
-            print(f"  嵌入批次 {i // batch_size + 1}/{(len(all_chunks) + batch_size - 1) // batch_size}")
+            t0_b = time.time()
             self.vector_store.add_chunks(batch, embedder)
+            log.debug("嵌入批次 %d: %d chunks, %.1fs", i // batch_size + 1, len(batch), time.time() - t0_b)
+        t_embed_total = time.time() - t_embed
+        print(f"  嵌入完成 ({t_embed_total:.1f}s)")
+        log.info("[API] 嵌入完成, 总耗时 %.1fs", t_embed_total)
 
-        # 构建 BM25
-        print("正在构建 BM25 索引...")
+        # BM25 — 本地
+        print("【本地】正在构建 BM25 索引...")
+        log.info("[本地] 构建 BM25 索引...")
+        t_bm25 = time.time()
         self.bm25.index_chunks(all_chunks)
+        log.info("[本地] BM25 完成, %.1fs", time.time() - t_bm25)
 
         # 持久化
         print("正在保存索引...")
+        log.info("[本地] 保存索引到磁盘...")
+        t_save = time.time()
         self.vector_store.save()
         self.bm25.save(self.config)
+        log.info("[本地] 索引已保存, %.1fs", time.time() - t_save)
 
-        print(f"索引构建完成: FAISS({self.vector_store.chunk_count} chunks), BM25({len(all_chunks)} chunks)")
+        total = time.time() - t0
+        print(f"索引构建完成: FAISS({self.vector_store.chunk_count} chunks), BM25({len(all_chunks)} chunks), 总耗时 {total:.1f}s")
+        log.info("构建完成: faiss=%d, bm25=%d, 总耗时 %.1fs", self.vector_store.chunk_count, len(all_chunks), total)
         return self.vector_store, self.bm25
 
     def load(self) -> tuple[FaissVectorStore, BM25Retriever]:
-        """从磁盘加载已有索引"""
+        t0 = time.time()
+        log.info("从磁盘加载索引...")
         embedder = EmbeddingService(self.config)
         self.vector_store.load(embedder)
         self.bm25.load(self.config)
-        print(f"已加载索引: FAISS({self.vector_store.chunk_count}), BM25({len(self.bm25._chunks)})")
+        log.info("索引已加载: FAISS(%d), BM25(%d), %.1fs", self.vector_store.chunk_count, len(self.bm25._chunks), time.time() - t0)
+        print(f"已加载索引: FAISS({self.vector_store.chunk_count}), BM25({len(self.bm25._chunks)}), 耗时 {time.time() - t0:.1f}s")
         return self.vector_store, self.bm25
 
 
 def get_parser(config: RagConfig) -> PdfParser:
-    """根据配置创建 PDF 解析器"""
     if config.pdf_parser == "docling":
         return DoclingParser(
             chunk_size=config.chunk_size,
