@@ -26,8 +26,10 @@ def cli():
 )
 @click.option("--chunk-size", default=1000, help="分块大小（字符数）")
 @click.option("--chunk-overlap", default=200, help="分块重叠（字符数）")
-def index(config, pdfs_dir, parser, chunk_size, chunk_overlap):
-    """构建 FAISS + BM25 索引"""
+@click.option("--limit", default=0, type=int, help="限制处理的 PDF 数量（0=全部）")
+@click.option("--force", is_flag=True, help="强制重新解析已有缓存的 PDF")
+def index(config, pdfs_dir, parser, chunk_size, chunk_overlap, limit, force):
+    """构建 FAISS + BM25 索引（支持缓存，避免重复消耗 API token）"""
     cfg = RagConfig()
     if pdfs_dir:
         cfg.pdfs_dir = Path(pdfs_dir)
@@ -36,11 +38,10 @@ def index(config, pdfs_dir, parser, chunk_size, chunk_overlap):
     cfg.chunk_overlap = chunk_overlap
 
     # 检查是否已有索引
-    if cfg.faiss_index_path.exists():
+    if cfg.faiss_index_path.exists() and not force:
         print(f"发现已有索引: {cfg.faiss_index_path}")
         resp = input("是否重新构建？(y/n): ")
         if resp.lower() != "y":
-            # 加载已有索引
             p = get_parser(cfg)
             builder = IndexBuilder(cfg, p)
             builder.load()
@@ -49,7 +50,7 @@ def index(config, pdfs_dir, parser, chunk_size, chunk_overlap):
 
     p = get_parser(cfg)
     builder = IndexBuilder(cfg, p)
-    builder.build()
+    builder.build(limit=limit, force=force)
 
 
 @cli.command()
@@ -212,7 +213,10 @@ def preview(pdf, parser):
 @click.option("--team-email", default="")
 @click.option("--submission-name", default="")
 @click.option("--parser", default="pypdf2", type=click.Choice(["pypdf2", "docling"]))
-def pipeline(questions, output, team_email, submission_name, parser):
+@click.option("--limit", default=0, type=int, help="索引阶段限制 PDF 数量（0=全部）")
+@click.option("--force", is_flag=True, help="强制重新构建索引")
+@click.option("--reranker-model", default="", help="Reranker 模型名（默认使用 BAAI/bge-reranker-base）")
+def pipeline(questions, output, team_email, submission_name, parser, limit, force, reranker_model):
     """一键运行完整 pipeline: index → answer → evaluate"""
     cfg = RagConfig()
     cfg.pdf_parser = parser
@@ -231,10 +235,11 @@ def pipeline(questions, output, team_email, submission_name, parser):
     print("=" * 60)
     p = get_parser(cfg)
     builder = IndexBuilder(cfg, p)
-    if cfg.faiss_index_path.exists():
+    if cfg.faiss_index_path.exists() and not force:
+        print(f"发现已有索引: {cfg.faiss_index_path}")
         builder.load()
     else:
-        builder.build()
+        builder.build(limit=limit, force=force)
 
     # 2. 回答问题
     print("\n" + "=" * 60)
